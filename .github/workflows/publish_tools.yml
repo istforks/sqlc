@@ -1,0 +1,123 @@
+name: Publish fork tool image
+
+# This dispatch publishes. Use ci.yml for non-publishing preparation.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-sqlc-tools
+  cancel-in-progress: false
+
+env:
+  SQLC_VERSION: v1.29.0-istforks.1
+  IMAGE: ghcr.io/istforks/sqlc
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish-platform:
+    if: github.repository == 'istforks/sqlc' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout public build recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and load the pinned tool without publishing
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: tools
+          platforms: linux/${{ matrix.arch }}
+          build-args: SQLC_VERSION=${{ env.SQLC_VERSION }}
+          load: true
+          push: false
+          tags: sqlc-tools:verify
+          labels: |
+            org.opencontainers.image.source=https://github.com/istforks/sqlc
+            org.opencontainers.image.version=${{ env.SQLC_VERSION }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Verify the image before registry login or publication
+        env:
+          TOOL_ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(docker image inspect sqlc-tools:verify --format '{{.Architecture}}')" = "$TOOL_ARCH"
+          docker run --rm --network none sqlc-tools:verify version | grep -Fx "$SQLC_VERSION"
+          tool_dir="$RUNNER_TEMP/sqlc-tools"
+          mkdir -p "$tool_dir"
+          container="$(docker create sqlc-tools:verify)"
+          trap 'docker rm "$container" >/dev/null' EXIT
+          docker cp "$container:/sqlc" "$tool_dir/sqlc"
+          docker cp "$container:/build-info.txt" "$tool_dir/build-info.txt"
+          grep -F 'go1.24.2' "$tool_dir/build-info.txt"
+          grep -F "$SQLC_VERSION" "$tool_dir/build-info.txt"
+          grep -F 'GOOS=linux' "$tool_dir/build-info.txt"
+          grep -F "GOARCH=$TOOL_ARCH" "$tool_dir/build-info.txt"
+          grep -F 'CGO_ENABLED=1' "$tool_dir/build-info.txt"
+          file "$tool_dir/sqlc"
+          program_headers="$(readelf -l "$tool_dir/sqlc")"
+          dynamic_section="$(readelf -d "$tool_dir/sqlc")"
+          if grep -q INTERP <<< "$program_headers" || grep -q '(NEEDED)' <<< "$dynamic_section"; then
+            echo 'Expected static linkage retaining the native CGO PostgreSQL parser.' >&2
+            exit 1
+          fi
+          sha256sum "$tool_dir/sqlc" "$tool_dir/build-info.txt"
+      - name: Log in using the automatic workflow token
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the exact verified image for this architecture
+        env:
+          TOOL_ARCH: ${{ matrix.arch }}
+        run: |
+          reference="$IMAGE:tools-$SQLC_VERSION-$TOOL_ARCH"
+          docker tag sqlc-tools:verify "$reference"
+          docker push "$reference"
+
+  publish-index:
+    needs: publish-platform
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Log in using the automatic workflow token
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and report the combined manifest
+        run: |
+          reference="$IMAGE:tools-$SQLC_VERSION"
+          docker buildx imagetools create --tag "$reference" "$reference-amd64" "$reference-arm64"
+          docker buildx imagetools inspect "$reference" --raw | jq -e \
+            '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort == ["linux/amd64", "linux/arm64"]'
+          printf '## Published tool image\n\nPin the combined manifest digest below.\n\n```text\n' >> "$GITHUB_STEP_SUMMARY"
+          docker buildx imagetools inspect "$reference" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '```\n\nCheck package visibility separately before anonymous downloads.\n' >> "$GITHUB_STEP_SUMMARY"
