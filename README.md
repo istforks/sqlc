@@ -29,6 +29,70 @@ Check out [an interactive example](https://play.sqlc.dev/) to see it in action, 
 
 Additional languages can be added via [plugins](https://docs.sqlc.dev/en/latest/reference/language-support.html#community-language-support).
 
+## Prebuilt Linux fork tool preparation
+
+The approved fork version is **v1.29.0-istforks.1**. The `tools` Docker target
+installs that exact tagged module with the existing image's Go 1.24.2 compiler.
+It retains **CGO=1** and static linkage: disabling CGO would select the different
+WASI PostgreSQL parser. The executable reports the fork version, rather than the
+upstream `v1.29.0` fallback. It exports `/sqlc` and `/build-info.txt`.
+
+Manual dispatch of the existing `ci.yml` workflow prepares tools on native Linux
+AMD64 and ARM64 runners, verifies their version, architecture and standalone
+linkage, and retains archives plus SHA-256 checksums as workflow artifacts.
+Preparation uses read-only repository permissions and performs no registry login,
+image push or GitHub Release publication. Normal push/PR database-test and
+vulnerability jobs are unchanged; the manual preparation path does not run them.
+
+### Operator: prepare and download, without publishing
+
+Run these in a **host terminal**, after the reviewed workflow/Dockerfile changes
+are available on GitHub `main`. Existing GitHub CLI access is required. These
+commands run the remote workflow; uncommitted local edits are not used.
+
+```sh
+gh workflow run ci.yml --repo istforks/sqlc --ref main
+gh run list --repo istforks/sqlc --workflow ci.yml --event workflow_dispatch --limit 5
+```
+
+Use the matching run ID from the list in the following two commands:
+
+```sh
+gh run watch RUN_ID --repo istforks/sqlc --exit-status
+gh run download RUN_ID --repo istforks/sqlc --pattern 'sqlc-v1.29.0-istforks.1-linux-*' --dir "$HOME/Downloads/sqlc-prebuilt"
+```
+
+The download contains one directory per architecture. For ARM64, verify and
+extract on the host (use the corresponding `amd64` names for AMD64):
+
+```sh
+cd "$HOME/Downloads/sqlc-prebuilt/sqlc-v1.29.0-istforks.1-linux-arm64"
+shasum -a 256 -c sqlc_v1.29.0-istforks.1_linux_arm64.tar.gz.sha256
+tar -xzf sqlc_v1.29.0-istforks.1_linux_arm64.tar.gz
+cat version.txt build-info.txt
+```
+
+These are **Linux executables**, not native macOS programs. Use the matching
+architecture inside development containers. Actions artifacts have normal run
+retention and are not permanent GitHub Releases or published GHCR images.
+Publishing and consumer adoption require separate approval; this preparation
+does not change consumer versions or replace their installations.
+
+### Optional local build/export
+
+From this repository's root, export the pinned tool for the Docker host's native
+Linux architecture without publishing:
+
+```sh
+docker buildx build --target tools --output "type=local,dest=$HOME/Downloads/sqlc-tools-local" .
+```
+
+The first build needs the pinned compiler image and modules; later builds reuse
+native Docker layers and Go cache mounts. Prefer the native CI jobs for both
+architectures rather than emulating CGO compilation on an ARM Mac. A future
+binary-only image can use the same `tools` target and `/sqlc` path. The default
+Docker target remains the existing release image and its release helper.
+
 ## Sponsors
 
 Development is possible thanks to our sponsors. If you would like to support sqlc,

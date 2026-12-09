@@ -1,11 +1,80 @@
 name: go
+# Host/operator, after these changes are available on main:
+#   gh workflow run ci.yml --repo istforks/sqlc --ref main
+#   gh run list --repo istforks/sqlc --workflow ci.yml --event workflow_dispatch
+# Manual preparation does not run database suites or publish packages/images.
 on:
   push:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 jobs:
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      SQLC_VERSION: v1.29.0-istforks.1
+    steps:
+      - name: Checkout workflow and Dockerfile
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build pinned CGO tool on its native Linux architecture
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: tools
+          platforms: linux/${{ matrix.arch }}
+          build-args: SQLC_VERSION=${{ env.SQLC_VERSION }}
+          push: false
+          outputs: type=local,dest=${{ runner.temp }}/sqlc-tools
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+      - name: Check executable and package it with build information
+        shell: bash
+        env:
+          TOOL_DIR: ${{ runner.temp }}/sqlc-tools
+          TOOL_ARCH: ${{ matrix.arch }}
+        run: |
+          "$TOOL_DIR/sqlc" version | tee "$TOOL_DIR/version.txt"
+          grep -Fx "$SQLC_VERSION" "$TOOL_DIR/version.txt"
+          grep -F "GOOS=linux" "$TOOL_DIR/build-info.txt"
+          grep -F "GOARCH=$TOOL_ARCH" "$TOOL_DIR/build-info.txt"
+          grep -F "CGO_ENABLED=1" "$TOOL_DIR/build-info.txt"
+          file "$TOOL_DIR/sqlc"
+          program_headers="$(readelf -l "$TOOL_DIR/sqlc")"
+          if grep -q INTERP <<< "$program_headers"; then
+            echo 'Expected static linkage matching the existing release image.' >&2
+            exit 1
+          fi
+          archive="sqlc_${SQLC_VERSION}_linux_${TOOL_ARCH}.tar.gz"
+          tar -C "$TOOL_DIR" -czf "$RUNNER_TEMP/$archive" sqlc version.txt build-info.txt
+          cd "$RUNNER_TEMP"
+          sha256sum "$archive" > "$archive.sha256"
+      - name: Retain preparation artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlc-${{ env.SQLC_VERSION }}-linux-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/sqlc_*.tar.gz
+            ${{ runner.temp }}/sqlc_*.tar.gz.sha256
+          if-no-files-found: error
+
   test:
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       matrix:
         # Disabling windows builds while we fix installing PostgreSQL 16
@@ -74,6 +143,7 @@ jobs:
         CGO_ENABLED: ${{ matrix.cgo }}
 
   vuln_check:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
     timeout-minutes: 5
 
