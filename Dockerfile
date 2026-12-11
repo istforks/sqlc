@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-# The default image remains unchanged. --target tools exports the pinned fork
+# The default image contains sqlc. --target tools exports the pinned fork
 # executable, retaining the native CGO PostgreSQL parser and static linkage.
-ARG TOOL_GO_VERSION=1.24.2
+ARG TOOL_GO_VERSION=1.27.0
 
 # STEP 1: Build sqlc
-FROM golang:1.24.2 AS builder
+FROM golang:1.27.0-bookworm AS builder
 
 COPY . /workspace
 WORKDIR /workspace
